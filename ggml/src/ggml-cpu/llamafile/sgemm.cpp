@@ -53,6 +53,7 @@
 #include "ggml-cpu-impl.h"
 #include "ggml-quants.h"
 #include "simd-mappings.h"
+#include "../arch/riscv/rv64_sgemm.h"
 
 #include <array>
 #include <type_traits>
@@ -4373,7 +4374,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     assert(params->ith < params->nth);
 
     // only enable sgemm for prompt processing
-#if !defined(__MMA__)
+#if !defined(__MMA__) && !defined(GGML_RV64_SWAR_SGEMM)
     if (n < 2)
         return false;
 #endif
@@ -4668,6 +4669,17 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             params->ith, params->nth};
         tb.matmul(m, n);
         return true;
+#elif defined(GGML_RV64_SWAR_SGEMM)
+        if (n < 4) {
+            return false;
+        }
+        tinyBLAS_Q0_RV64::gemm_q8_0_prefill(
+            m, n, k,
+            (const block_q8_0 *)A, lda,
+            (const block_q8_0 *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth);
+        return true;
 #else
         return false;
 #endif
@@ -4716,6 +4728,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             params->ith, params->nth};
         tb.matmul(m, n);
         return true;
+#elif defined(GGML_RV64_SWAR_SGEMM)
+        tinyBLAS_Q0_RV64::gemm_q4_0(
+            m, n, k,
+            (const block_q4_0 *)A, lda,
+            (const block_q8_0 *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth);
+        return true;
 #else
         return false;
 #endif
@@ -4742,6 +4762,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             (float *)C, ldc,
             params->ith, params->nth};
         tb.matmul(m, n);
+        return true;
+#elif defined(GGML_RV64_SWAR_SGEMM)
+        tinyBLAS_Q0_RV64::gemm_q5_0(
+            m, n, k,
+            (const block_q5_0 *)A, lda,
+            (const block_q8_0 *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth);
         return true;
 #else
         return false;
@@ -4834,6 +4862,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             params->ith, params->nth};
         tb.matmul(m, n);
         return true;
+#elif defined(GGML_RV64_SWAR_SGEMM)
+        tinyBLAS_QK_RV64::gemm_q4_K(
+            m, n, k,
+            (const block_q4_K *)A, lda,
+            (const block_q8_K *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth);
+        return true;
 #else
         return false;
 #endif
@@ -4851,6 +4887,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             params->ith, params->nth};
         tb.matmul(m, n);
         return true;
+#elif defined(GGML_RV64_SWAR_SGEMM)
+        tinyBLAS_QK_RV64::gemm_q5_K(
+            m, n, k,
+            (const block_q5_K *)A, lda,
+            (const block_q8_K *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth);
+        return true;
 #else
         return false;
 #endif
@@ -4867,6 +4911,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             (float *)C, ldc,
             params->ith, params->nth};
         tb.matmul(m, n);
+        return true;
+#elif defined(GGML_RV64_SWAR_SGEMM)
+        tinyBLAS_QK_RV64::gemm_q6_K(
+            m, n, k,
+            (const block_q6_K *)A, lda,
+            (const block_q8_K *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth);
         return true;
 #else
         return false;
