@@ -17,6 +17,7 @@
 
 #define GGML_CPU_CLANG_WORKAROUND
 #include "../../repack.h"
+#include "rv64_swar.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
@@ -1702,3 +1703,198 @@ void ggml_gemm_q2_K_16x1_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     }
 }
 #endif
+
+// ============================================================================
+// RV64 scalar SWAR repacked Q4_0_4x8 kernels (zero-switch aligned 4-row layout)
+// ============================================================================
+void ggml_gemv_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(GGML_RV64_SWAR)
+    const int qk = QK8_0;
+    const int nb = n / qk;
+    const int ncols_interleaved = 4;
+
+    assert(n % qk == 0);
+    assert(nc % ncols_interleaved == 0);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    struct unpacked_q8_0_repack {
+        uint64_t be[4];
+        uint64_t bo[4];
+        int32_t  bias_q4;
+        float    d;
+    };
+
+    constexpr int KB = 32; // 32 * 72B = 2.25 KiB L1d-resident tile
+    unpacked_q8_0_repack u[KB];
+
+    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
+    const uint64_t m4    = 0x000F000F000F000FULL;
+    const uint64_t xmask = 0x8888888888888888ULL;
+
+    for (int k0 = 0; k0 < nb; k0 += KB) {
+        const int kb = (nb - k0 < KB) ? (nb - k0) : KB;
+
+        for (int ib = 0; ib < kb; ++ib) {
+            uint64_t y0, y1, y2, y3;
+            ggml_rv64_load_u64x4(a_ptr[k0 + ib].qs, &y0, &y1, &y2, &y3);
+            ggml_rv64_unpack_y8(y0, &u[ib].be[0], &u[ib].bo[0]);
+            ggml_rv64_unpack_y8(y1, &u[ib].be[1], &u[ib].bo[1]);
+            ggml_rv64_unpack_y8(y2, &u[ib].be[2], &u[ib].bo[2]);
+            ggml_rv64_unpack_y8(y3, &u[ib].be[3], &u[ib].bo[3]);
+            const uint64_t bsum = (u[ib].be[0] + u[ib].bo[0])
+                                + (u[ib].be[1] + u[ib].bo[1])
+                                + (u[ib].be[2] + u[ib].bo[2])
+                                + (u[ib].be[3] + u[ib].bo[3]);
+            u[ib].bias_q4 = 32768 - (int32_t) (ggml_rv64_hsum16x4(bsum) << 3);
+            u[ib].d       = GGML_CPU_FP16_TO_FP32(a_ptr[k0 + ib].d);
+        }
+
+        const int nx = nc / ncols_interleaved;
+        for (int x = 0; x < nx; ++x) {
+            const block_q4_0x4 * GGML_RESTRICT b_ptr = (const block_q4_0x4 *) vx + x * nb + k0;
+            float sumf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+            for (int ib = 0; ib < kb; ++ib) {
+                ggml_rv64_prefetch_r(&b_ptr[ib], 256);
+                const uint64_t b0e = u[ib].be[0], b0o = u[ib].bo[0];
+                const uint64_t b1e = u[ib].be[1], b1o = u[ib].bo[1];
+                const uint64_t b2e = u[ib].be[2], b2o = u[ib].bo[2];
+                const uint64_t b3e = u[ib].be[3], b3o = u[ib].bo[3];
+                const int32_t  bu  = u[ib].bias_q4;
+                const float    dy  = u[ib].d;
+
+                const uint64_t * qs64 = (const uint64_t *) b_ptr[ib].qs;
+
+                for (int j = 0; j < 4; ++j) {
+                    const uint64_t x0 = qs64[j]     ^ xmask;
+                    const uint64_t x1 = qs64[j + 4] ^ xmask;
+
+                    const uint64_t a0e =  x0        & m4, a0o = (x0 >>  8) & m4;
+                    const uint64_t a1e =  x1        & m4, a1o = (x1 >>  8) & m4;
+                    const uint64_t a2e = (x0 >>  4) & m4, a2o = (x0 >> 12) & m4;
+                    const uint64_t a3e = (x1 >>  4) & m4, a3o = (x1 >> 12) & m4;
+
+                    const uint64_t p_lo = a0e * b0e + a0o * b0o + a1e * b1e + a1o * b1o;
+                    const uint64_t p_hi = a2e * b2e + a2o * b2o + a3e * b3e + a3o * b3o;
+                    const uint64_t asum = (a0e + a0o) + (a1e + a1o) + (a2e + a2o) + (a3e + a3o);
+                    const int32_t  sumi = (int32_t) ((p_lo >> 48) + (p_hi >> 48))
+                                        - (int32_t) (ggml_rv64_hsum16x4(asum) << 7) + bu;
+                    sumf[j] += (float) sumi * (GGML_CPU_FP16_TO_FP32(b_ptr[ib].d[j]) * dy);
+                }
+            }
+
+            if (k0 == 0) {
+                for (int j = 0; j < 4; ++j) s[x * 4 + j] = sumf[j];
+            } else {
+                for (int j = 0; j < 4; ++j) s[x * 4 + j] += sumf[j];
+            }
+        }
+    }
+#else
+    ggml_gemv_q4_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+void ggml_gemm_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(GGML_RV64_SWAR)
+    const int qk = QK8_0;
+    const int nb = n / qk;
+    const int ncols_interleaved = 4;
+
+    assert(n % qk == 0);
+    assert(nr % 4 == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    struct unpacked_q8_0_repack {
+        uint64_t be[4];
+        uint64_t bo[4];
+        int32_t  bias_q4;
+        float    d;
+    };
+
+    constexpr int KB = 32; // 4 * 32 * 72B = 9.0 KiB L1d-resident tile
+    unpacked_q8_0_repack u[4][KB];
+
+    const uint64_t m4    = 0x000F000F000F000FULL;
+    const uint64_t xmask = 0x8888888888888888ULL;
+    const int nx = nc / ncols_interleaved;
+
+    for (int y = 0; y < nr / 4; ++y) {
+        const block_q8_0x4 * a_base = (const block_q8_0x4 *) vy + y * nb;
+
+        for (int k0 = 0; k0 < nb; k0 += KB) {
+            const int kb = (nb - k0 < KB) ? (nb - k0) : KB;
+
+            for (int ib = 0; ib < kb; ++ib) {
+                const uint64_t * a64 = (const uint64_t *) a_base[k0 + ib].qs;
+                for (int m = 0; m < 4; ++m) {
+                    ggml_rv64_unpack_y8(a64[ 0 + m], &u[m][ib].be[0], &u[m][ib].bo[0]);
+                    ggml_rv64_unpack_y8(a64[ 4 + m], &u[m][ib].be[1], &u[m][ib].bo[1]);
+                    ggml_rv64_unpack_y8(a64[ 8 + m], &u[m][ib].be[2], &u[m][ib].bo[2]);
+                    ggml_rv64_unpack_y8(a64[12 + m], &u[m][ib].be[3], &u[m][ib].bo[3]);
+                    const uint64_t bsum = (u[m][ib].be[0] + u[m][ib].bo[0])
+                                        + (u[m][ib].be[1] + u[m][ib].bo[1])
+                                        + (u[m][ib].be[2] + u[m][ib].bo[2])
+                                        + (u[m][ib].be[3] + u[m][ib].bo[3]);
+                    u[m][ib].bias_q4 = 32768 - (int32_t) (ggml_rv64_hsum16x4(bsum) << 3);
+                    u[m][ib].d       = GGML_CPU_FP16_TO_FP32(a_base[k0 + ib].d[m]);
+                }
+            }
+
+            for (int x = 0; x < nx; ++x) {
+                const block_q4_0x4 * GGML_RESTRICT b_ptr = (const block_q4_0x4 *) vx + x * nb + k0;
+                float sumf[4][4] = {};
+
+                for (int ib = 0; ib < kb; ++ib) {
+                    ggml_rv64_prefetch_r(&b_ptr[ib], 256);
+                    const uint64_t * qs64 = (const uint64_t *) b_ptr[ib].qs;
+                    const unpacked_q8_0_repack & u0 = u[0][ib];
+                    const unpacked_q8_0_repack & u1 = u[1][ib];
+                    const unpacked_q8_0_repack & u2 = u[2][ib];
+                    const unpacked_q8_0_repack & u3 = u[3][ib];
+
+                    for (int j = 0; j < 4; ++j) {
+                        const uint64_t x0 = qs64[j]     ^ xmask;
+                        const uint64_t x1 = qs64[j + 4] ^ xmask;
+
+                        const uint64_t a0e =  x0        & m4, a0o = (x0 >>  8) & m4;
+                        const uint64_t a1e =  x1        & m4, a1o = (x1 >>  8) & m4;
+                        const uint64_t a2e = (x0 >>  4) & m4, a2o = (x0 >> 12) & m4;
+                        const uint64_t a3e = (x1 >>  4) & m4, a3o = (x1 >> 12) & m4;
+
+                        const uint64_t asum   = (a0e + a0o) + (a1e + a1o) + (a2e + a2o) + (a3e + a3o);
+                        const int32_t  a_bias = -(int32_t) (ggml_rv64_hsum16x4(asum) << 7);
+                        const float    dx     = GGML_CPU_FP16_TO_FP32(b_ptr[ib].d[j]);
+
+                        #define RV64_REPACK_ACC(U, M) do { \
+                            const uint64_t p_lo = a0e * (U).be[0] + a0o * (U).bo[0] + a1e * (U).be[1] + a1o * (U).bo[1]; \
+                            const uint64_t p_hi = a2e * (U).be[2] + a2o * (U).bo[2] + a3e * (U).be[3] + a3o * (U).bo[3]; \
+                            const int32_t  sumi = (int32_t) ((p_lo >> 48) + (p_hi >> 48)) + a_bias + (U).bias_q4; \
+                            sumf[(M)][j] += (float) sumi * (dx * (U).d); \
+                        } while (0)
+
+                        RV64_REPACK_ACC(u0, 0);
+                        RV64_REPACK_ACC(u1, 1);
+                        RV64_REPACK_ACC(u2, 2);
+                        RV64_REPACK_ACC(u3, 3);
+                        #undef RV64_REPACK_ACC
+                    }
+                }
+
+                if (k0 == 0) {
+                    for (int m = 0; m < 4; ++m)
+                        for (int j = 0; j < 4; ++j)
+                            s[(y * 4 + m) * bs + x * 4 + j] = sumf[m][j];
+                } else {
+                    for (int m = 0; m < 4; ++m)
+                        for (int j = 0; j < 4; ++j)
+                            s[(y * 4 + m) * bs + x * 4 + j] += sumf[m][j];
+                }
+            }
+        }
+    }
+#else
+    ggml_gemm_q4_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}

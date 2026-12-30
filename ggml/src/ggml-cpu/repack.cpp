@@ -5016,6 +5016,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
             #endif
         }
+#if defined(__riscv) && (__riscv_xlen == 64) && !defined(__riscv_v) && !defined(__riscv_xtheadvector) && \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+        if (cur->ne[1] % 4 == 0) {
+            return &q4_0_4x8_q8_0;
+        }
+#endif
     } else if (cur->type == GGML_TYPE_Q4_K) {
         if (ggml_cpu_has_avx2()) {
             if (cur->ne[1] % 8 == 0) {

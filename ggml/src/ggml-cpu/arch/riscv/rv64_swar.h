@@ -133,6 +133,19 @@ static inline void ggml_rv64_load_u64x4(const void * p, uint64_t * o0, uint64_t 
     }
 }
 
+// Fast-path aligned loader for naturally 8-byte aligned blocks (block_q4_K = 144B, block_q5_K = 176B)
+static inline void ggml_rv64_load_u64x4_aligned(const void * p, uint64_t * o0, uint64_t * o1, uint64_t * o2, uint64_t * o3) {
+    if (__builtin_expect(((uintptr_t) p & 7) == 0, 1)) {
+        const uint64_t * q = (const uint64_t *) p;
+        *o0 = q[0];
+        *o1 = q[1];
+        *o2 = q[2];
+        *o3 = q[3];
+        return;
+    }
+    ggml_rv64_load_u64x4(p, o0, o1, o2, o3);
+}
+
 // Scatter 4 bits at positions {0, 2, 4, 6} into bit positions {4, 20, 36, 52}
 static inline uint64_t ggml_rv64_scatter4_bit4(uint64_t bits) {
     return ((bits & 0x55ULL) * 0x0000400100040010ULL) & 0x0010001000100010ULL;
