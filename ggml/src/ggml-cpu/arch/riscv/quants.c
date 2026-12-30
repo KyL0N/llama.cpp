@@ -29,6 +29,226 @@
 
 #define UNUSED GGML_UNUSED
 
+#if defined(__riscv) && (__riscv_xlen == 64) && !defined(__riscv_v) && !defined(__riscv_xtheadvector) && \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#define GGML_RV64_SWAR 1
+
+static inline uint64_t ggml_rv64_bswap64(uint64_t v) {
+    return __builtin_bswap64(v);
+}
+
+// Strict-bounds, zero-unaligned-trap loaders for 2-byte aligned quantization blocks.
+// Many RV64GC cores (e.g. SiFive U74) trap unaligned 64-bit loads to M-mode (~700 cycles).
+static inline void ggml_rv64_load_u64x2(const void * p, uint64_t * o0, uint64_t * o1) {
+    const uintptr_t addr = (uintptr_t) p;
+    switch (addr & 7) {
+        case 0: {
+            const uint64_t * q = (const uint64_t *) p;
+            *o0 = q[0];
+            *o1 = q[1];
+            return;
+        }
+        case 4: {
+            const uint32_t * q = (const uint32_t *) p;
+            const uint64_t a = q[0];
+            const uint64_t b = *(const uint64_t *) (q + 1);
+            const uint64_t c = q[3];
+            *o0 = a | (b << 32);
+            *o1 = (b >> 32) | (c << 32);
+            return;
+        }
+        case 2: {
+            const uint16_t * h = (const uint16_t *) p;
+            const uint64_t a = h[0];
+            const uint64_t b = *(const uint32_t *) (h + 1);
+            const uint64_t c = *(const uint64_t *) (h + 3);
+            const uint64_t d = h[7];
+            *o0 = a | (b << 16) | (c << 48);
+            *o1 = (c >> 16) | (d << 48);
+            return;
+        }
+        case 6: {
+            const uint16_t * h = (const uint16_t *) p;
+            const uint64_t a = h[0];
+            const uint64_t b = *(const uint64_t *) (h + 1);
+            const uint64_t c = *(const uint32_t *) (h + 5);
+            const uint64_t d = h[7];
+            *o0 = a | (b << 16);
+            *o1 = (b >> 48) | (c << 16) | (d << 48);
+            return;
+        }
+        default: {
+            memcpy(o0, p, 8);
+            memcpy(o1, (const uint8_t *) p + 8, 8);
+            return;
+        }
+    }
+}
+
+static inline void ggml_rv64_load_u64x4(const void * p, uint64_t * o0, uint64_t * o1, uint64_t * o2, uint64_t * o3) {
+    const uintptr_t addr = (uintptr_t) p;
+    switch (addr & 7) {
+        case 0: {
+            const uint64_t * q = (const uint64_t *) p;
+            *o0 = q[0];
+            *o1 = q[1];
+            *o2 = q[2];
+            *o3 = q[3];
+            return;
+        }
+        case 4: {
+            const uint32_t * q = (const uint32_t *) p;
+            const uint64_t a  = q[0];
+            const uint64_t b0 = *(const uint64_t *) (q + 1);
+            const uint64_t b1 = *(const uint64_t *) (q + 3);
+            const uint64_t b2 = *(const uint64_t *) (q + 5);
+            const uint64_t c  = q[7];
+            *o0 = a | (b0 << 32);
+            *o1 = (b0 >> 32) | (b1 << 32);
+            *o2 = (b1 >> 32) | (b2 << 32);
+            *o3 = (b2 >> 32) | (c  << 32);
+            return;
+        }
+        case 2: {
+            const uint16_t * h = (const uint16_t *) p;
+            const uint64_t a  = h[0];
+            const uint64_t b  = *(const uint32_t *) (h + 1);
+            const uint64_t c0 = *(const uint64_t *) (h + 3);
+            const uint64_t c1 = *(const uint64_t *) (h + 7);
+            const uint64_t c2 = *(const uint64_t *) (h + 11);
+            const uint64_t d  = h[15];
+            *o0 = a | (b << 16) | (c0 << 48);
+            *o1 = (c0 >> 16) | (c1 << 48);
+            *o2 = (c1 >> 16) | (c2 << 48);
+            *o3 = (c2 >> 16) | (d  << 48);
+            return;
+        }
+        case 6: {
+            const uint16_t * h = (const uint16_t *) p;
+            const uint64_t a  = h[0];
+            const uint64_t c0 = *(const uint64_t *) (h + 1);
+            const uint64_t c1 = *(const uint64_t *) (h + 5);
+            const uint64_t c2 = *(const uint64_t *) (h + 9);
+            const uint64_t c3 = *(const uint32_t *) (h + 13);
+            const uint64_t d  = h[15];
+            *o0 = a | (c0 << 16);
+            *o1 = (c0 >> 48) | (c1 << 16);
+            *o2 = (c1 >> 48) | (c2 << 16);
+            *o3 = (c2 >> 48) | (c3 << 16) | (d << 48);
+            return;
+        }
+        default: {
+            const uint8_t * b = (const uint8_t *) p;
+            memcpy(o0, b +  0, 8);
+            memcpy(o1, b +  8, 8);
+            memcpy(o2, b + 16, 8);
+            memcpy(o3, b + 24, 8);
+            return;
+        }
+    }
+}
+
+// Scatter 4 bits at positions {0, 2, 4, 6} into bit positions {4, 20, 36, 52}
+static inline uint64_t ggml_rv64_scatter4_bit4(uint64_t bits) {
+    return ((bits & 0x55ULL) * 0x0000400100040010ULL) & 0x0010001000100010ULL;
+}
+
+static inline uint32_t ggml_rv64_hsum16x4(uint64_t v) {
+    return (uint32_t) ((v * 0x0001000100010001ULL) >> 48);
+}
+
+// Bias signed int8 -> unsigned [0, 255] via XOR 0x80 and reverse lane order for
+// single-multiply 4-lane SWAR dot product in bits [63:48].
+static inline void ggml_rv64_unpack_y8(uint64_t y_word, uint64_t * b_even, uint64_t * b_odd) {
+    const uint64_t u = y_word ^ 0x8080808080808080ULL;
+    const uint64_t r = ggml_rv64_bswap64(u);
+    *b_odd  = r & 0x00FF00FF00FF00FFULL;
+    *b_even = (r >> 8) & 0x00FF00FF00FF00FFULL;
+}
+
+static inline int32_t ggml_rv64_swar_q4_K_sub32(
+        uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
+        uint64_t y0, uint64_t y1, uint64_t y2, uint64_t y3, int hi_shift) {
+    const uint64_t m4 = 0x000F000F000F000FULL;
+    const uint64_t a0e = (x0 >> hi_shift)       & m4;
+    const uint64_t a0o = (x0 >> (hi_shift + 8)) & m4;
+    const uint64_t a1e = (x1 >> hi_shift)       & m4;
+    const uint64_t a1o = (x1 >> (hi_shift + 8)) & m4;
+    const uint64_t a2e = (x2 >> hi_shift)       & m4;
+    const uint64_t a2o = (x2 >> (hi_shift + 8)) & m4;
+    const uint64_t a3e = (x3 >> hi_shift)       & m4;
+    const uint64_t a3o = (x3 >> (hi_shift + 8)) & m4;
+
+    uint64_t b0e, b0o, b1e, b1o, b2e, b2o, b3e, b3o;
+    ggml_rv64_unpack_y8(y0, &b0e, &b0o);
+    ggml_rv64_unpack_y8(y1, &b1e, &b1o);
+    ggml_rv64_unpack_y8(y2, &b2e, &b2o);
+    ggml_rv64_unpack_y8(y3, &b3e, &b3o);
+
+    // 4 lanes * 15 * 255 = 15,300; 4 products summed = 61,200 < 65,536 (zero carry overflow)
+    const uint64_t dot0 = (a0e * b0e + a0o * b0o + a1e * b1e + a1o * b1o) >> 48;
+    const uint64_t dot1 = (a2e * b2e + a2o * b2o + a3e * b3e + a3o * b3o) >> 48;
+    const uint64_t asum = (a0e + a0o) + (a1e + a1o) + (a2e + a2o) + (a3e + a3o);
+
+    return (int32_t) (dot0 + dot1) - (int32_t) (ggml_rv64_hsum16x4(asum) << 7);
+}
+
+
+static inline int32_t ggml_rv64_swar_q5_K_sub32(
+        uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
+        uint64_t h0, uint64_t h1, uint64_t h2, uint64_t h3,
+        uint64_t y0, uint64_t y1, uint64_t y2, uint64_t y3,
+        int hi_shift, int qh_shift) {
+    const uint64_t m4 = 0x000F000F000F000FULL;
+    const uint64_t m1 = 0x0001000100010001ULL;
+    const uint64_t a0e = ((x0 >> hi_shift)       & m4) | (((h0 >> qh_shift)       & m1) << 4);
+    const uint64_t a0o = ((x0 >> (hi_shift + 8)) & m4) | (((h0 >> (qh_shift + 8)) & m1) << 4);
+    const uint64_t a1e = ((x1 >> hi_shift)       & m4) | (((h1 >> qh_shift)       & m1) << 4);
+    const uint64_t a1o = ((x1 >> (hi_shift + 8)) & m4) | (((h1 >> (qh_shift + 8)) & m1) << 4);
+    const uint64_t a2e = ((x2 >> hi_shift)       & m4) | (((h2 >> qh_shift)       & m1) << 4);
+    const uint64_t a2o = ((x2 >> (hi_shift + 8)) & m4) | (((h2 >> (qh_shift + 8)) & m1) << 4);
+    const uint64_t a3e = ((x3 >> hi_shift)       & m4) | (((h3 >> qh_shift)       & m1) << 4);
+    const uint64_t a3o = ((x3 >> (hi_shift + 8)) & m4) | (((h3 >> (qh_shift + 8)) & m1) << 4);
+
+    uint64_t b0e, b0o, b1e, b1o, b2e, b2o, b3e, b3o;
+    ggml_rv64_unpack_y8(y0, &b0e, &b0o);
+    ggml_rv64_unpack_y8(y1, &b1e, &b1o);
+    ggml_rv64_unpack_y8(y2, &b2e, &b2o);
+    ggml_rv64_unpack_y8(y3, &b3e, &b3o);
+
+    // 4 lanes * 31 * 255 = 31,620; 2 products summed = 63,240 < 65,536
+    const uint64_t dot = ((a0e * b0e + a0o * b0o) >> 48)
+                       + ((a1e * b1e + a1o * b1o) >> 48)
+                       + ((a2e * b2e + a2o * b2o) >> 48)
+                       + ((a3e * b3e + a3o * b3o) >> 48);
+    const uint64_t asum = (a0e + a0o) + (a1e + a1o) + (a2e + a2o) + (a3e + a3o);
+
+    return (int32_t) dot - (int32_t) (ggml_rv64_hsum16x4(asum) << 7);
+}
+
+static inline int32_t ggml_rv64_swar_q6_K_sub16(
+        uint64_t ql0, uint64_t ql1, uint64_t qh0, uint64_t qh1,
+        uint64_t y0, uint64_t y1, int ql_shift, int qh_shift, int16_t bsum) {
+    const uint64_t m4 = 0x000F000F000F000FULL;
+    const uint64_t m2 = 0x0003000300030003ULL;
+    const uint64_t a0e = ((ql0 >> ql_shift)       & m4) | (((qh0 >> qh_shift)       & m2) << 4);
+    const uint64_t a0o = ((ql0 >> (ql_shift + 8)) & m4) | (((qh0 >> (qh_shift + 8)) & m2) << 4);
+    const uint64_t a1e = ((ql1 >> ql_shift)       & m4) | (((qh1 >> qh_shift)       & m2) << 4);
+    const uint64_t a1o = ((ql1 >> (ql_shift + 8)) & m4) | (((qh1 >> (qh_shift + 8)) & m2) << 4);
+
+    uint64_t b0e, b0o, b1e, b1o;
+    ggml_rv64_unpack_y8(y0, &b0e, &b0o);
+    ggml_rv64_unpack_y8(y1, &b1e, &b1o);
+
+    // 4 lanes * 63 * 255 = 64,260 < 65,536 (exact per multiply, zero carry overflow)
+    const uint64_t dot = ((a0e * b0e) >> 48) + ((a0o * b0o) >> 48)
+                       + ((a1e * b1e) >> 48) + ((a1o * b1o) >> 48);
+    const uint64_t asum = a0e + a0o + a1e + a1o;
+
+    return (int32_t) dot - (int32_t) (ggml_rv64_hsum16x4(asum) << 7) - 32 * (int32_t) bsum;
+}
+#endif
+
 void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
@@ -269,6 +489,55 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 
     *s = sumf;
+#elif defined(GGML_RV64_SWAR)
+    const int qk = QK8_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_q4_0 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    const uint64_t m4 = 0x000F000F000F000FULL;
+    float sumf = 0.0f;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        uint64_t x0, x1, y0, y1, y2, y3;
+        ggml_rv64_load_u64x2(x[ib].qs, &x0, &x1);
+        ggml_rv64_load_u64x4(y[ib].qs, &y0, &y1, &y2, &y3);
+
+        const uint64_t a0e =  x0        & m4, a0o = (x0 >>  8) & m4;
+        const uint64_t a1e =  x1        & m4, a1o = (x1 >>  8) & m4;
+        const uint64_t a2e = (x0 >>  4) & m4, a2o = (x0 >> 12) & m4;
+        const uint64_t a3e = (x1 >>  4) & m4, a3o = (x1 >> 12) & m4;
+
+        uint64_t b0e, b0o, b1e, b1o, b2e, b2o, b3e, b3o;
+        ggml_rv64_unpack_y8(y0, &b0e, &b0o);
+        ggml_rv64_unpack_y8(y1, &b1e, &b1o);
+        ggml_rv64_unpack_y8(y2, &b2e, &b2o);
+        ggml_rv64_unpack_y8(y3, &b3e, &b3o);
+
+        const uint64_t p_lo = a0e * b0e + a0o * b0o + a1e * b1e + a1o * b1o;
+        const uint64_t p_hi = a2e * b2e + a2o * b2o + a3e * b3e + a3o * b3o;
+        const uint64_t dot_u = (p_lo >> 48) + (p_hi >> 48);
+
+        const uint64_t a_sum = (a0e + a0o) + (a1e + a1o) + (a2e + a2o) + (a3e + a3o);
+        const uint64_t b_sum = (b0e + b0o) + (b1e + b1o) + (b2e + b2o) + (b3e + b3o);
+
+        const int32_t sumi = (int32_t) dot_u
+                           - (int32_t) (ggml_rv64_hsum16x4(a_sum) << 7)
+                           - (int32_t) (ggml_rv64_hsum16x4(b_sum) << 3)
+                           + 32768;
+
+        sumf += sumi * GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d);
+    }
+
+    *s = sumf;
 #else
     ggml_vec_dot_q4_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
@@ -369,6 +638,65 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
         vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, vl);
         vint32m1_t sum = __riscv_vwredsum_vs_i16m4_i32m1(mul, zero, vl);
         int32_t sumi = __riscv_vmv_x_s_i32m1_i32(sum);
+
+        sumf += (GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d)) * sumi;
+    }
+
+    *s = sumf;
+#elif defined(GGML_RV64_SWAR)
+    const int qk = QK8_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(qk == QK5_0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_q5_0 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    const uint64_t m4 = 0x000F000F000F000FULL;
+    float sumf = 0.0f;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        uint32_t qh;
+        memcpy(&qh, x[ib].qh, sizeof(qh));
+
+        uint64_t x0, x1, y0, y1, y2, y3;
+        ggml_rv64_load_u64x2(x[ib].qs, &x0, &x1);
+        ggml_rv64_load_u64x4(y[ib].qs, &y0, &y1, &y2, &y3);
+
+        const uint64_t a0e = ( x0        & m4) | ggml_rv64_scatter4_bit4((uint64_t) qh);
+        const uint64_t a0o = ((x0 >>  8) & m4) | ggml_rv64_scatter4_bit4((uint64_t) qh >>  1);
+        const uint64_t a1e = ( x1        & m4) | ggml_rv64_scatter4_bit4((uint64_t) qh >>  8);
+        const uint64_t a1o = ((x1 >>  8) & m4) | ggml_rv64_scatter4_bit4((uint64_t) qh >>  9);
+        const uint64_t a2e = ((x0 >>  4) & m4) | ggml_rv64_scatter4_bit4((uint64_t) qh >> 16);
+        const uint64_t a2o = ((x0 >> 12) & m4) | ggml_rv64_scatter4_bit4((uint64_t) qh >> 17);
+        const uint64_t a3e = ((x1 >>  4) & m4) | ggml_rv64_scatter4_bit4((uint64_t) qh >> 24);
+        const uint64_t a3o = ((x1 >> 12) & m4) | ggml_rv64_scatter4_bit4((uint64_t) qh >> 25);
+
+        uint64_t b0e, b0o, b1e, b1o, b2e, b2o, b3e, b3o;
+        ggml_rv64_unpack_y8(y0, &b0e, &b0o);
+        ggml_rv64_unpack_y8(y1, &b1e, &b1o);
+        ggml_rv64_unpack_y8(y2, &b2e, &b2o);
+        ggml_rv64_unpack_y8(y3, &b3e, &b3o);
+
+        // 4 lanes * 31 * 255 = 31,620; 2 products summed = 63,240 < 65,536
+        const uint64_t dot_u = ((a0e * b0e + a0o * b0o) >> 48)
+                             + ((a1e * b1e + a1o * b1o) >> 48)
+                             + ((a2e * b2e + a2o * b2o) >> 48)
+                             + ((a3e * b3e + a3o * b3o) >> 48);
+
+        const uint64_t a_sum = (a0e + a0o) + (a1e + a1o) + (a2e + a2o) + (a3e + a3o);
+        const uint64_t b_sum = (b0e + b0o) + (b1e + b1o) + (b2e + b2o) + (b3e + b3o);
+
+        const int32_t sumi = (int32_t) dot_u
+                           - (int32_t) (ggml_rv64_hsum16x4(a_sum) << 7)
+                           - (int32_t) (ggml_rv64_hsum16x4(b_sum) << 4)
+                           + 65536;
 
         sumf += (GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d)) * sumi;
     }
@@ -2068,6 +2396,69 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
             ggml_vec_dot_q4_K_q8_K_vl256(n, s, bs, vx, bx, vy, by, nrc);
             break;
     }
+#elif defined(GGML_RV64_SWAR)
+    assert(n % QK_K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_q4_K * GGML_RESTRICT x = vx;
+    const block_q8_K * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_K;
+
+    static const uint32_t kmask1 = 0x3f3f3f3f;
+    static const uint32_t kmask2 = 0x0f0f0f0f;
+    static const uint32_t kmask3 = 0x03030303;
+
+    uint32_t utmp[4];
+    const uint8_t * scales = (const uint8_t *) &utmp[0];
+    const uint8_t * mins   = (const uint8_t *) &utmp[2];
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        memcpy(utmp, x[i].scales, 12);
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = utmp[1] & kmask1;
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= kmask1;
+
+        int32_t sumi_mins = 0;
+        for (int j = 0; j < QK_K / 16; ++j) {
+            sumi_mins += y[i].bsums[j] * mins[j / 2];
+        }
+
+        int32_t block_sumi = 0;
+        for (int j = 0; j < QK_K / 64; ++j) {
+            uint64_t x0, x1, x2, x3;
+            uint64_t y0, y1, y2, y3;
+            ggml_rv64_load_u64x4(q4, &x0, &x1, &x2, &x3);
+
+            ggml_rv64_load_u64x4(q8, &y0, &y1, &y2, &y3);
+            const int32_t s0 = ggml_rv64_swar_q4_K_sub32(x0, x1, x2, x3, y0, y1, y2, y3, 0);
+
+            ggml_rv64_load_u64x4(q8 + 32, &y0, &y1, &y2, &y3);
+            const int32_t s1 = ggml_rv64_swar_q4_K_sub32(x0, x1, x2, x3, y0, y1, y2, y3, 4);
+
+            block_sumi += (int32_t) scales[2 * j + 0] * s0
+                        + (int32_t) scales[2 * j + 1] * s1;
+            q4 += 32;
+            q8 += 64;
+        }
+
+        const float d    = GGML_CPU_FP16_TO_FP32(x[i].d)    * y[i].d;
+        const float dmin = GGML_CPU_FP16_TO_FP32(x[i].dmin) * y[i].d;
+        sumf += d * block_sumi - dmin * sumi_mins;
+    }
+
+    *s = sumf;
 #else
     ggml_vec_dot_q4_K_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
@@ -2177,6 +2568,55 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     *s = sumf+sums;
 
+#elif defined(GGML_RV64_SWAR)
+    const uint8_t * scales = (const uint8_t *) &utmp[0];
+    const uint8_t * mins   = (const uint8_t *) &utmp[2];
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        uint64_t h0, h1, h2, h3;
+        ggml_rv64_load_u64x4(x[i].qh, &h0, &h1, &h2, &h3);
+
+        memcpy(utmp, x[i].scales, 12);
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = utmp[1] & kmask1;
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= kmask1;
+
+        int32_t sumi_mins = 0;
+        for (int j = 0; j < QK_K / 16; ++j) {
+            sumi_mins += y[i].bsums[j] * mins[j / 2];
+        }
+
+        int32_t block_sumi = 0;
+        for (int j = 0; j < QK_K / 64; ++j) {
+            uint64_t x0, x1, x2, x3;
+            uint64_t y0, y1, y2, y3;
+            ggml_rv64_load_u64x4(q4, &x0, &x1, &x2, &x3);
+
+            ggml_rv64_load_u64x4(q8, &y0, &y1, &y2, &y3);
+            const int32_t s0 = ggml_rv64_swar_q5_K_sub32(x0, x1, x2, x3, h0, h1, h2, h3, y0, y1, y2, y3, 0, 2 * j + 0);
+
+            ggml_rv64_load_u64x4(q8 + 32, &y0, &y1, &y2, &y3);
+            const int32_t s1 = ggml_rv64_swar_q5_K_sub32(x0, x1, x2, x3, h0, h1, h2, h3, y0, y1, y2, y3, 4, 2 * j + 1);
+
+            block_sumi += (int32_t) scales[2 * j + 0] * s0
+                        + (int32_t) scales[2 * j + 1] * s1;
+            q4 += 32;
+            q8 += 64;
+        }
+
+        const float d    = GGML_CPU_FP16_TO_FP32(x[i].d)    * y[i].d;
+        const float dmin = GGML_CPU_FP16_TO_FP32(x[i].dmin) * y[i].d;
+        sumf += d * block_sumi - dmin * sumi_mins;
+    }
+
+    *s = sumf;
 #else
 
     UNUSED(x);
@@ -2733,6 +3173,60 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
             ggml_vec_dot_q6_K_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
             break;
     }
+#elif defined(GGML_RV64_SWAR)
+    assert(n % QK_K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_q6_K * GGML_RESTRICT x = vx;
+    const block_q8_K * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_K;
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT ql = x[i].ql;
+        const uint8_t * GGML_RESTRICT qh = x[i].qh;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        int32_t block_sumi = 0;
+        int is = 0;
+
+        for (int half = 0; half < QK_K / 128; ++half) {
+            uint64_t qlA[4], qlB[4], qhW[4], yw[4];
+            ggml_rv64_load_u64x4(ql,      &qlA[0], &qlA[1], &qlA[2], &qlA[3]);
+            ggml_rv64_load_u64x4(ql + 32, &qlB[0], &qlB[1], &qlB[2], &qlB[3]);
+            ggml_rv64_load_u64x4(qh,      &qhW[0], &qhW[1], &qhW[2], &qhW[3]);
+
+            ggml_rv64_load_u64x4(q8 + 0, &yw[0], &yw[1], &yw[2], &yw[3]);
+            block_sumi += (int32_t) x[i].scales[is] * ggml_rv64_swar_q6_K_sub16(qlA[0], qlA[1], qhW[0], qhW[1], yw[0], yw[1], 0, 0, y[i].bsums[is]); is++;
+            block_sumi += (int32_t) x[i].scales[is] * ggml_rv64_swar_q6_K_sub16(qlA[2], qlA[3], qhW[2], qhW[3], yw[2], yw[3], 0, 0, y[i].bsums[is]); is++;
+
+            ggml_rv64_load_u64x4(q8 + 32, &yw[0], &yw[1], &yw[2], &yw[3]);
+            block_sumi += (int32_t) x[i].scales[is] * ggml_rv64_swar_q6_K_sub16(qlB[0], qlB[1], qhW[0], qhW[1], yw[0], yw[1], 0, 2, y[i].bsums[is]); is++;
+            block_sumi += (int32_t) x[i].scales[is] * ggml_rv64_swar_q6_K_sub16(qlB[2], qlB[3], qhW[2], qhW[3], yw[2], yw[3], 0, 2, y[i].bsums[is]); is++;
+
+            ggml_rv64_load_u64x4(q8 + 64, &yw[0], &yw[1], &yw[2], &yw[3]);
+            block_sumi += (int32_t) x[i].scales[is] * ggml_rv64_swar_q6_K_sub16(qlA[0], qlA[1], qhW[0], qhW[1], yw[0], yw[1], 4, 4, y[i].bsums[is]); is++;
+            block_sumi += (int32_t) x[i].scales[is] * ggml_rv64_swar_q6_K_sub16(qlA[2], qlA[3], qhW[2], qhW[3], yw[2], yw[3], 4, 4, y[i].bsums[is]); is++;
+
+            ggml_rv64_load_u64x4(q8 + 96, &yw[0], &yw[1], &yw[2], &yw[3]);
+            block_sumi += (int32_t) x[i].scales[is] * ggml_rv64_swar_q6_K_sub16(qlB[0], qlB[1], qhW[0], qhW[1], yw[0], yw[1], 4, 6, y[i].bsums[is]); is++;
+            block_sumi += (int32_t) x[i].scales[is] * ggml_rv64_swar_q6_K_sub16(qlB[2], qlB[3], qhW[2], qhW[3], yw[2], yw[3], 4, 6, y[i].bsums[is]); is++;
+
+            ql += 64;
+            qh += 32;
+            q8 += 128;
+        }
+
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        sumf += d * block_sumi;
+    }
+
+    *s = sumf;
 #else
     ggml_vec_dot_q6_K_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif

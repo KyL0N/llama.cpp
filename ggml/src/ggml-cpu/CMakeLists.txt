@@ -538,6 +538,9 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             if (GGML_RV_ZBA)
                 string(APPEND MARCH_STR "_zba")
             endif()
+            if (GGML_RV_ZBB)
+                string(APPEND MARCH_STR "_zbb")
+            endif()
             if (GGML_CPU_RISCV64_SPACEMIT)
                 # `xsmtvdotii' is only required for GCC >= 15.
                 if (CMAKE_C_COMPILER_ID STREQUAL "GNU" AND
